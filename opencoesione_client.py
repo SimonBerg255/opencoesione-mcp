@@ -189,7 +189,32 @@ async def find_territory_slug(name: str) -> str | None:
     return None
 
 
-# ── Reference data caches ───────────────────────────────────────────
+# ── Reference data — static embeds + API fallback ────────────────────
+# Temi and nature change very rarely (order of years). Embedded to avoid
+# 403 blocks from cloud provider IPs that OpenCoesione's WAF rejects.
+
+_TEMI_STATIC = [
+    {"slug": "ricerca-e-innovazione", "codice": "01", "descrizione_breve": "Ricerca e innovazione"},
+    {"slug": "reti-servizi-digitali", "codice": "02", "descrizione_breve": "Reti e servizi digitali"},
+    {"slug": "competitivita-imprese", "codice": "03", "descrizione_breve": "Competitività delle imprese"},
+    {"slug": "energia", "codice": "04", "descrizione_breve": "Energia"},
+    {"slug": "ambiente", "codice": "05", "descrizione_breve": "Ambiente"},
+    {"slug": "cultura-e-turismo", "codice": "06", "descrizione_breve": "Cultura e turismo"},
+    {"slug": "trasporti", "codice": "07", "descrizione_breve": "Trasporti e mobilità"},
+    {"slug": "occupazione", "codice": "08", "descrizione_breve": "Occupazione e lavoro"},
+    {"slug": "inclusione-sociale", "codice": "09", "descrizione_breve": "Inclusione sociale e salute"},
+    {"slug": "istruzione", "codice": "11", "descrizione_breve": "Istruzione e formazione"},
+    {"slug": "capacita-amministrativa", "codice": "13", "descrizione_breve": "Capacità amministrativa"},
+]
+
+_NATURE_STATIC = [
+    {"slug": "acquisto-beni-e-servizi", "codice": "01", "descrizione_breve": "Acquisto beni e servizi"},
+    {"slug": "infrastrutture", "codice": "03", "descrizione_breve": "Infrastrutture"},
+    {"slug": "incentivi-alle-imprese", "codice": "07", "descrizione_breve": "Incentivi alle imprese"},
+    {"slug": "contributi-a-persone", "codice": "06", "descrizione_breve": "Contributi a persone"},
+    {"slug": "conferimenti-capitale", "codice": "08", "descrizione_breve": "Conferimenti capitale"},
+    {"slug": "non-disponibile", "codice": "ND", "descrizione_breve": "Non disponibile"},
+]
 
 _temi_cache: list[dict] | None = None
 _nature_cache: list[dict] | None = None
@@ -199,48 +224,56 @@ _programmi_cache: list[dict] | None = None
 async def get_temi() -> list[dict]:
     global _temi_cache
     if _temi_cache is None:
-        data = await api_get("/temi.json")
-        _temi_cache = data.get("results", [])
+        try:
+            data = await api_get("/temi.json")
+            _temi_cache = data.get("results", [])
+        except (httpx.HTTPStatusError, httpx.ConnectError, httpx.TimeoutException):
+            _temi_cache = _TEMI_STATIC
     return _temi_cache
 
 
 async def get_nature() -> list[dict]:
     global _nature_cache
     if _nature_cache is None:
-        data = await api_get("/nature.json")
-        _nature_cache = data.get("results", [])
+        try:
+            data = await api_get("/nature.json")
+            _nature_cache = data.get("results", [])
+        except (httpx.HTTPStatusError, httpx.ConnectError, httpx.TimeoutException):
+            _nature_cache = _NATURE_STATIC
     return _nature_cache
 
 
 async def get_programmi() -> list[dict]:
     global _programmi_cache
     if _programmi_cache is None:
-        all_prog = []
-        page = 1
-        while True:
-            data = await api_get("/programmi.json", params={"page": str(page)})
-            results = data.get("results", [])
-            if not results:
-                break
-            all_prog.extend(results)
-            if not data.get("next"):
-                break
-            page += 1
-            if page > 30:
-                break
-        _programmi_cache = all_prog
+        try:
+            all_prog = []
+            page = 1
+            while True:
+                data = await api_get("/programmi.json", params={"page": str(page)})
+                results = data.get("results", [])
+                if not results:
+                    break
+                all_prog.extend(results)
+                if not data.get("next"):
+                    break
+                page += 1
+                if page > 30:
+                    break
+            _programmi_cache = all_prog
+        except (httpx.HTTPStatusError, httpx.ConnectError, httpx.TimeoutException):
+            _programmi_cache = []
     return _programmi_cache
 
 
 async def search_territories(query: str, max_results: int = 20) -> list[dict]:
     """
-    Search territories by name. Fetches first few pages and filters client-side.
-    Used only by list_reference_data — other tools use find_territory_slug.
+    Search territories by name. Tries API first, falls back to slug construction.
     """
     q_lower = query.lower().strip()
     matches = []
 
-    # Fetch only 3 pages to conserve rate limit
+    # Try API — may be blocked from cloud IPs
     for page in range(1, 4):
         try:
             data = await api_get("/territori.json", params={"page": str(page)})
@@ -251,10 +284,10 @@ async def search_territories(query: str, max_results: int = 20) -> list[dict]:
                         return matches
             if not data.get("next"):
                 break
-        except httpx.HTTPStatusError:
+        except (httpx.HTTPStatusError, httpx.ConnectError, httpx.TimeoutException):
             break
 
-    # If not enough matches, construct slug candidates
+    # Fallback: construct slug candidates from name
     if not matches:
         slug_base = _name_to_slug(query)
         for suffix in ["comune", "provincia", "regione"]:
