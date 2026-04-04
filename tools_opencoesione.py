@@ -1,7 +1,7 @@
 """
 Tool implementations for the OpenCoesione MCP server.
 All tools return formatted text strings — never raw JSON.
-Hard cap: 20 results per tool call.
+Hard cap: 10 results per tool call. 6000 char output limit.
 """
 
 from __future__ import annotations
@@ -49,27 +49,56 @@ def _fmt_money(val: str | None) -> str:
         return val
 
 
+def _parse_money(val: str | None) -> float:
+    """Parse Italian money string to float. Returns 0.0 on failure."""
+    if not val:
+        return 0.0
+    try:
+        return float(val.replace(".", "").replace(",", "."))
+    except (ValueError, TypeError):
+        return 0.0
+
+
+def _absorption_rate(fin: str | None, pag: str | None) -> str:
+    """Compute absorption rate (pagamenti / finanziamento × 100)."""
+    f = _parse_money(fin)
+    p = _parse_money(pag)
+    if f > 0:
+        return f"{(p / f) * 100:.1f}%"
+    return "N/D"
+
+
 def _fmt_project_summary(p: dict) -> str:
     """Format a compact project summary from list results."""
     cod = p.get("cod_locale_progetto", "N/D")
+    cup = p.get("cup", "")
     titolo = (p.get("oc_titolo_progetto", "N/D") or "N/D")[:120]
     tema = p.get("oc_tema_sintetico", "N/D")
     stato = p.get("oc_stato_progetto", "N/D")
-    fin = _fmt_money(p.get("oc_finanz_tot_pub_netto"))
-    pag = _fmt_money(p.get("tot_pagamenti"))
+    fin_raw = p.get("oc_finanz_tot_pub_netto")
+    pag_raw = p.get("tot_pagamenti")
+    fin = _fmt_money(fin_raw)
+    pag = _fmt_money(pag_raw)
+    tasso = _absorption_rate(fin_raw, pag_raw)
 
-    # Show max 3 soggetti in summary — some projects have thousands
-    soggetti_str = ""
+    # Show CUP if available
+    cup_str = f" | CUP: {cup}" if cup else ""
+
+    # Show max 3 soggetti — prioritise attuatore role
     soggetti = p.get("soggetti", [])
-    shown = 0
+    attuatori = []
+    altri = []
     for s in soggetti:
-        if shown >= 3:
-            break
         if isinstance(s, dict):
             nome = (s.get("denominazione", "N/D") or "N/D")[:80]
-            ruoli = ", ".join(s.get("ruoli", []))
-            soggetti_str += f"\n  Soggetto: {nome} ({ruoli})"
-            shown += 1
+            ruoli = s.get("ruoli", [])
+            ruoli_str = ", ".join(ruoli) if isinstance(ruoli, list) else str(ruoli)
+            if isinstance(ruoli, list) and any("ttuator" in r.lower() for r in ruoli):
+                attuatori.append(f"\n  Attuatore: {nome}")
+            else:
+                altri.append(f"\n  Soggetto: {nome} ({ruoli_str})")
+    # Show attuatori first, then others, max 3 total
+    soggetti_str = "".join((attuatori + altri)[:3])
     if len(soggetti) > 3:
         soggetti_str += f"\n  ... e altri {len(soggetti) - 3} soggetti"
 
@@ -83,8 +112,9 @@ def _fmt_project_summary(p: dict) -> str:
 
     return (
         f"**{titolo}**\n"
-        f"  Codice: {cod} | Tema: {tema} | Stato: {stato}\n"
-        f"  Finanziamento: {fin} | Pagamenti: {pag}"
+        f"  Codice: {cod}{cup_str}\n"
+        f"  Tema: {tema} | Stato: {stato}\n"
+        f"  Finanziamento: {fin} | Pagamenti: {pag} | Assorbimento: {tasso}"
         f"{soggetti_str}"
         f"{territori_str}"
     )
@@ -120,19 +150,16 @@ async def search_projects(
     - User asks about beneficiaries → use search_beneficiaries
 
     Parameters:
-    - query: free-text search in Italian (e.g. "scuola", "bonifica", "digitale").
-      NOTE: the API may not reliably filter by keyword — always combine with
-      tema, territorio, or other structured filters for best results.
-    - tema: thematic area slug. Valid values: ricerca-e-innovazione, reti-servizi-digitali,
+    - query: free-text search in Italian (e.g. "scuola", "bonifica", "digitale")
+    - tema: thematic area slug. Valid: ricerca-e-innovazione, reti-servizi-digitali,
       competitivita-imprese, energia, ambiente, cultura-e-turismo, trasporti,
       occupazione, inclusione-sociale, istruzione, capacita-amministrativa
     - natura: project nature slug. Valid: acquisto-beni-e-servizi, infrastrutture,
       incentivi-alle-imprese, contributi-a-persone, conferimenti-capitale
     - territorio: municipality/province/region name (e.g. "Napoli", "Sicilia").
-      Will be resolved to the correct territory slug automatically.
-    - fonte: funding source filter from facets (e.g. "FS1420" for Fondi Strutturali 2014-2020,
-      "FS2127" for 2021-2027, "FSC1420" for FSC 2014-2020)
-    - stato: project status slug. Valid: concluso, in_corso, liquidato, non_avviato
+      Resolved automatically.
+    - fonte: funding source (e.g. "FS1420", "FS2127", "FSC1420")
+    - stato: project status. Valid: concluso, in_corso, liquidato, non_avviato
     - programma: operational programme code (e.g. "2014IT16M2OP005")
     - page: page number (default 1)
     """
@@ -168,30 +195,36 @@ async def search_projects(
     last_page = data.get("last_page", 1)
 
     if not results:
-        return f"Nessun progetto trovato con i filtri specificati. Prova con termini più ampi o diversi filtri."
+        hints = []
+        if tema:
+            hints.append("rimuovi il filtro tema")
+        if fonte:
+            hints.append("rimuovi il filtro fonte")
+        if territorio:
+            hints.append("prova con la provincia o regione invece del comune")
+        suggestion = " Suggerimenti: " + ", ".join(hints) + "." if hints else ""
+        return f"Nessun progetto trovato.{suggestion}"
+
+    # Sort by financing descending (largest first) for relevance
+    results_sorted = sorted(
+        results,
+        key=lambda p: _parse_money(p.get("oc_finanz_tot_pub_netto")),
+        reverse=True,
+    )
 
     lines = [
-        f"**Trovati {count:,} progetti** (pagina {current_page}/{last_page}, mostrati {len(results[:MAX_RESULTS])})\n"
+        f"**Trovati {count:,} progetti** (pagina {current_page}/{last_page}, "
+        f"mostrati i {min(len(results_sorted), MAX_RESULTS)} più finanziati)\n"
     ]
 
-    # Show facets summary if available
-    facets = data.get("facet_counts", {})
-    if facets and not tema:
-        temi_facets = facets.get("tema", [])
-        if temi_facets:
-            top_temi = temi_facets[:5]
-            lines.append("Temi principali: " + " | ".join(top_temi))
-            lines.append("")
-
-    for p in results[:MAX_RESULTS]:
+    for p in results_sorted[:MAX_RESULTS]:
         lines.append(_fmt_project_summary(p))
         lines.append("")
-        # Stop early if output is already large
         if len("\n".join(lines)) > SAFE_OUTPUT_CAP - 200:
             lines.append("... (ulteriori risultati omessi per limiti di spazio)")
             break
 
-    if count > MAX_RESULTS:
+    if count > len(results_sorted):
         lines.append(f"→ Per più risultati: page={current_page + 1}")
 
     return _safe_return("\n".join(lines), "search_projects")
@@ -225,17 +258,16 @@ async def get_project_detail(codice_locale: str) -> str:
     tema = data.get("oc_tema_sintetico", "N/D")
     stato = data.get("oc_stato_progetto", "N/D")
     stato_proc = data.get("oc_stato_procedurale", "N/D")
-    stato_fin = data.get("oc_stato_finanziario", "N/D")
     fase = data.get("oc_descr_fase_corrente", "N/D")
 
     # Financial data
-    fin_pub = _fmt_money(data.get("oc_finanz_tot_pub_netto"))
+    fin_pub_raw = data.get("oc_finanz_tot_pub_netto")
+    pag_raw = data.get("tot_pagamenti")
+    fin_pub = _fmt_money(fin_pub_raw)
     fin_ue = _fmt_money(data.get("oc_finanz_ue_netto"))
-    fin_fesr = _fmt_money(data.get("oc_finanz_ue_fesr_netto"))
-    fin_fse = _fmt_money(data.get("oc_finanz_ue_fse_netto"))
-    fin_fsc = _fmt_money(data.get("oc_finanz_stato_fsc_netto"))
-    pagamenti = _fmt_money(data.get("tot_pagamenti"))
+    pagamenti = _fmt_money(pag_raw)
     impegni = _fmt_money(data.get("impegni"))
+    tasso = _absorption_rate(fin_pub_raw, pag_raw)
 
     # Dates
     data_inizio = data.get("oc_data_inizio_progetto", "N/D")
@@ -245,50 +277,50 @@ async def get_project_detail(codice_locale: str) -> str:
     lines = [
         f"# {titolo}",
         f"**Codice locale:** {cod} | **CUP:** {cup}",
-        f"**Ciclo:** {ciclo}",
+        f"**Ciclo:** {ciclo} | **Tema:** {tema}",
         "",
     ]
 
     if sintesi:
-        lines.append(f"**Sintesi:** {sintesi[:500]}")
+        lines.append(f"**Sintesi:** {sintesi[:400]}")
         lines.append("")
 
     lines.extend([
         "## Stato",
-        f"  Stato progetto: {stato}",
-        f"  Stato procedurale: {stato_proc}",
-        f"  Stato finanziario: {stato_fin}",
-        f"  Fase corrente: {fase}",
-        f"  Tema: {tema}",
+        f"  Stato: {stato} | Procedurale: {stato_proc} | Fase: {fase}",
         "",
         "## Finanziamento",
         f"  Finanziamento pubblico totale: {fin_pub}",
         f"  Di cui UE: {fin_ue}",
-        f"    FESR: {fin_fesr} | FSE: {fin_fse} | FSC: {fin_fsc}",
-        f"  Impegni: {impegni}",
-        f"  Pagamenti: {pagamenti}",
+        f"  Impegni: {impegni} | Pagamenti: {pagamenti}",
+        f"  **Tasso di assorbimento: {tasso}**",
         "",
         "## Date",
-        f"  Inizio: {data_inizio}",
-        f"  Fine prevista: {data_fine_prev}",
+        f"  Inizio: {data_inizio} | Fine prevista: {data_fine_prev}",
     ])
     if data_fine_eff:
         lines.append(f"  Fine effettiva: {data_fine_eff}")
 
-    # Subjects — cap at 5 (some projects have thousands)
+    # Subjects — show attuatore first, then others, cap at 5
     soggetti = data.get("soggetti", [])
     if soggetti:
         lines.append("")
         lines.append("## Soggetti")
-        for s in soggetti[:5]:
+        attuatori = []
+        altri = []
+        for s in soggetti:
             if isinstance(s, dict):
                 nome = (s.get("denominazione", "N/D") or "N/D")[:80]
+                cf = s.get("codice_fiscale", "")
                 ruoli = s.get("ruoli", [])
-                if isinstance(ruoli, list):
-                    ruoli_str = ", ".join(r.get("ruolo", str(r)) if isinstance(r, dict) else str(r) for r in ruoli)
+                ruoli_str = ", ".join(ruoli) if isinstance(ruoli, list) else str(ruoli)
+                entry = f"  - **{nome}** (CF: {cf}) — {ruoli_str}"
+                if isinstance(ruoli, list) and any("ttuator" in r.lower() for r in ruoli):
+                    attuatori.append(entry)
                 else:
-                    ruoli_str = str(ruoli)
-                lines.append(f"  - {nome} — {ruoli_str}")
+                    altri.append(entry)
+        for entry in (attuatori + altri)[:5]:
+            lines.append(entry)
         if len(soggetti) > 5:
             lines.append(f"  ... e altri {len(soggetti) - 5} soggetti")
 
@@ -297,37 +329,26 @@ async def get_project_detail(codice_locale: str) -> str:
     if territori:
         lines.append("")
         lines.append("## Localizzazioni")
-        for t in territori[:10]:
+        for t in territori[:5]:
             if isinstance(t, dict):
-                nome = t.get("denominazione", "N/D")
-                tipo = t.get("tipo", "")
-                lines.append(f"  - {nome} (tipo: {tipo})")
+                lines.append(f"  - {t.get('denominazione', 'N/D')}")
             else:
                 lines.append(f"  - {t}")
-
-    # Procedural phases
-    fasi = data.get("fasi_procedurali", [])
-    if fasi:
-        lines.append("")
-        lines.append("## Fasi procedurali")
-        for f in fasi[:10]:
-            if isinstance(f, dict):
-                descr = f.get("oc_descr_fase", "N/D")
-                inizio_eff = f.get("data_inizio_effettiva", "")
-                fine_eff = f.get("data_fine_effettiva", "")
-                lines.append(f"  - {descr}: inizio={inizio_eff} fine={fine_eff}")
+        if len(territori) > 5:
+            lines.append(f"  ... e altri {len(territori) - 5} territori")
 
     # Link
     link = data.get("oc_link", "")
     if link:
         lines.append("")
-        lines.append(f"**Pagina progetto:** {link}")
+        lines.append(f"Pagina: {link}")
 
     return _safe_return("\n".join(lines), "get_project_detail")
 
 
 async def search_beneficiaries(
     query: str | None = None,
+    codice_fiscale: str | None = None,
     tema: str | None = None,
     ruolo: str | None = None,
     territorio: str | None = None,
@@ -340,23 +361,52 @@ async def search_beneficiaries(
     - User asks about who is receiving EU funds
     - User asks about a specific organisation or company
     - User asks "chi attua i progetti FESR in Puglia?"
-    - User wants to find a beneficiary by name or tax code
+    - User wants to find a beneficiary by name or tax code (P.IVA / codice fiscale)
+    - RPCT/transparency check: verify if a named entity is a beneficiary
 
     THEN CALL:
-    → For full detail on one subject, results include a link
     → To see their projects, use search_projects with the subject name
+    → If only one result, full detail is shown automatically
 
     DO NOT USE when:
     - User asks about projects → use search_projects
     - User wants aggregate statistics → use get_territory_summary
 
     Parameters:
-    - query: free-text search for organisation name (in Italian)
+    - query: free-text search for organisation name or tax code (in Italian).
+      Also accepts codice fiscale / P.IVA as query text.
+    - codice_fiscale: direct lookup by tax code (codice fiscale or P.IVA).
+      If provided, fetches the subject detail directly via /soggetti/{cf}.json
     - tema: thematic area slug filter
     - ruolo: role filter slug (e.g. "attuatore", "programmatore", "beneficiario")
     - territorio: territory name (resolved automatically to slug)
     - page: page number (default 1)
     """
+    # Direct lookup by codice fiscale
+    if codice_fiscale:
+        cf_clean = codice_fiscale.strip()
+        try:
+            data = await api_get(f"/soggetti/{cf_clean}.json")
+            nome = data.get("denominazione", "N/D")
+            cf = data.get("codice_fiscale", cf_clean)
+            ruoli_list = data.get("ruoli", [])
+            ruoli_str = ", ".join(ruoli_list) if isinstance(ruoli_list, list) else str(ruoli_list)
+            n_progetti = data.get("progetti", "N/D")
+            costo = _fmt_money(data.get("costo_pubblico"))
+
+            lines = [
+                f"# {nome}",
+                f"**Codice fiscale / P.IVA:** {cf}",
+                f"**Ruoli:** {ruoli_str}",
+                f"**Progetti collegati:** {n_progetti} | **Costo pubblico:** {costo}",
+            ]
+            temi = data.get("temi", [])
+            if temi and isinstance(temi, list):
+                lines.append(f"**Temi:** {', '.join(temi[:5])}")
+            return _safe_return("\n".join(lines), "search_beneficiaries")
+        except Exception:
+            return f"Soggetto con codice fiscale '{cf_clean}' non trovato."
+
     params: dict[str, str] = {}
     if query:
         params["q"] = query
@@ -385,24 +435,18 @@ async def search_beneficiaries(
         return "Nessun soggetto trovato con i filtri specificati."
 
     lines = [
-        f"**Trovati {count:,} soggetti** (pagina {current_page}/{last_page}, mostrati {len(results[:MAX_RESULTS])})\n"
+        f"**Trovati {count:,} soggetti** (pagina {current_page}/{last_page}, mostrati {min(len(results), MAX_RESULTS)})\n"
     ]
 
     for s in results[:MAX_RESULTS]:
         nome = s.get("denominazione", "N/D")
-        slug = s.get("slug", "")
         ruoli = s.get("ruoli", [])
         ruoli_str = ", ".join(ruoli) if isinstance(ruoli, list) else str(ruoli)
         progetti = s.get("progetti", "N/D")
         costo = _fmt_money(s.get("costo_pubblico"))
-        temi = s.get("temi", [])
-        temi_str = ", ".join(temi[:3]) if isinstance(temi, list) else ""
 
         lines.append(f"**{nome}**")
-        lines.append(f"  Ruoli: {ruoli_str}")
-        lines.append(f"  Progetti: {progetti} | Costo pubblico: {costo}")
-        if temi_str:
-            lines.append(f"  Temi: {temi_str}")
+        lines.append(f"  Ruoli: {ruoli_str} | Progetti: {progetti} | Costo: {costo}")
         lines.append("")
 
     if count > MAX_RESULTS:
@@ -452,24 +496,10 @@ async def get_territory_summary(territorio: str) -> str:
     pagamenti_coesione = _fmt_money(totali.get("pagamenti_coesione"))
     n_progetti = totali.get("progetti", "N/D")
 
-    # Calculate absorption rate
-    tasso = "N/D"
-    try:
-        cp = float(totali.get("costo_pubblico", "0").replace(".", "").replace(",", "."))
-        pg = float(totali.get("pagamenti", "0").replace(".", "").replace(",", "."))
-        if cp > 0:
-            tasso = f"{(pg / cp) * 100:.1f}%"
-    except (ValueError, TypeError):
-        pass
-
-    tasso_coesione = "N/D"
-    try:
-        cpc = float(totali.get("costo_pubblico_coesione", "0").replace(".", "").replace(",", "."))
-        pgc = float(totali.get("pagamenti_coesione", "0").replace(".", "").replace(",", "."))
-        if cpc > 0:
-            tasso_coesione = f"{(pgc / cpc) * 100:.1f}%"
-    except (ValueError, TypeError):
-        pass
+    tasso = _absorption_rate(totali.get("costo_pubblico"), totali.get("pagamenti"))
+    tasso_coesione = _absorption_rate(
+        totali.get("costo_pubblico_coesione"), totali.get("pagamenti_coesione")
+    )
 
     lines = [
         f"# Riepilogo fondi di coesione — {nome} ({tipo_label})",
@@ -504,17 +534,6 @@ async def get_territory_summary(territorio: str) -> str:
                 n = t.get("progetti", "")
                 lines.append(f"  - {desc}: {cp_t} finanziati, {pg_t} pagati ({n} progetti)")
 
-    # Breakdown by stato
-    stati = agg.get("stati_progetto", [])
-    if stati:
-        lines.append("")
-        lines.append("## Ripartizione per stato")
-        for s in stati:
-            if isinstance(s, dict):
-                desc = s.get("descrizione", "N/D")
-                n = s.get("progetti", "")
-                lines.append(f"  - {desc}: {n} progetti")
-
     lines.append("")
     lines.append(f"Dati aggiornati al: {data.get('data_aggiornamento', 'N/D')}")
     lines.append("Fonte: OpenCoesione (CC BY-SA 3.0)")
@@ -542,7 +561,7 @@ async def list_reference_data(
     Parameters:
     - type: one of "temi", "nature", "programmi", "territori"
     - query: optional text filter (for territori and programmi searches).
-      For territories: searches by name. For programmes: searches by description.
+      For territories: searches by name. For programmes: searches by description or fonte code.
     """
     type_lower = type.lower().strip()
 
@@ -568,7 +587,12 @@ async def list_reference_data(
         items = await get_programmi()
         if query:
             q_lower = query.lower()
-            items = [p for p in items if q_lower in p.get("descrizione", "").lower() or q_lower in p.get("codice", "").lower()]
+            items = [
+                p for p in items
+                if q_lower in p.get("descrizione", "").lower()
+                or q_lower in p.get("codice", "").lower()
+                or q_lower in p.get("slug", "").lower()
+            ]
         lines = [f"**Programmi operativi** ({len(items)} trovati)\n"]
         for p in items[:MAX_RESULTS]:
             codice = p.get("codice", "")
