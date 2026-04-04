@@ -13,17 +13,19 @@ import asyncio
 import os
 import re
 import time
-import threading
 import httpx
 
 BASE_URL = "https://opencoesione.gov.it/it/api"
 
-# Rate limiter: sliding window, 10 req/min to stay under the 12/min limit
+# ── Async-safe rate limiter ──────────────────────────────────────────
+# OpenCoesione enforces 12 req/min for anonymous access.
+# We use an asyncio.Lock + sliding window to stay safely under the cap.
+# Conservative limit of 8 req/min leaves headroom for retries.
+
+_rate_lock = asyncio.Lock()
 _request_times: list[float] = []
-_rate_lock = threading.Lock()
-RATE_LIMIT = 10  # stay under 12/min anonymous cap
+RATE_LIMIT = 8  # conservative: well under 12/min anonymous cap
 RATE_WINDOW = 60  # seconds
-MIN_DELAY = 0.5  # minimum delay between requests
 
 
 def _get_auth() -> httpx.BasicAuth | None:
@@ -35,64 +37,71 @@ def _get_auth() -> httpx.BasicAuth | None:
 
 
 async def _rate_wait() -> None:
-    """Enforce sliding window rate limit."""
-    with _rate_lock:
+    """Enforce sliding window rate limit with proper async locking."""
+    async with _rate_lock:
         now = time.monotonic()
         _request_times[:] = [t for t in _request_times if now - t < RATE_WINDOW]
         if len(_request_times) >= RATE_LIMIT:
-            sleep_time = RATE_WINDOW - (now - _request_times[0]) + 0.5
+            oldest = _request_times[0]
+            sleep_time = RATE_WINDOW - (now - oldest) + 1.0
             if sleep_time > 0:
                 await asyncio.sleep(sleep_time)
         _request_times.append(time.monotonic())
-    await asyncio.sleep(MIN_DELAY)
+
+
+_HEADERS = {
+    "User-Agent": "Mozilla/5.0 (compatible; OpenCoesioneMCP/1.0; +https://opencoesione.gov.it)",
+    "Accept": "application/json",
+}
 
 
 async def api_get(path: str, params: dict | None = None, timeout: float = 60.0) -> dict:
     """
     GET a JSON resource from the OpenCoesione API.
-
-    Args:
-        path: Resource path WITHOUT base URL, e.g. "/progetti.json"
-              Must end with .json
-        params: Optional query parameters
-        timeout: Request timeout in seconds (default 60s for large responses)
-    Returns:
-        Parsed JSON as dict
+    Retries up to 3 times on 429/403 with exponential backoff.
     """
-    await _rate_wait()
     url = f"{BASE_URL}{path}"
     auth = _get_auth()
 
-    headers = {
-        "User-Agent": "Mozilla/5.0 (compatible; OpenCoesioneMCP/1.0; +https://opencoesione.gov.it)",
-        "Accept": "application/json",
-    }
-    async with httpx.AsyncClient(
-        timeout=timeout,
-        follow_redirects=True,
-        auth=auth,
-    ) as client:
-        r = await client.get(url, params=params, headers=headers)
-        # Handle rate limiting with retry
-        if r.status_code == 429:
-            await asyncio.sleep(8)
-            await _rate_wait()
-            r = await client.get(url, params=params, headers=headers)
-        # Handle 403 with retry — some WAFs block on first request from new IPs
-        if r.status_code == 403:
-            await asyncio.sleep(3)
-            r = await client.get(url, params=params, headers=headers)
+    max_retries = 3
+    for attempt in range(max_retries + 1):
+        await _rate_wait()
+        async with httpx.AsyncClient(
+            timeout=timeout,
+            follow_redirects=True,
+            auth=auth,
+        ) as client:
+            r = await client.get(url, params=params, headers=_HEADERS)
+
+        if r.status_code in (429, 403) and attempt < max_retries:
+            # Parse retry-after from 429 body if available
+            wait = 10 * (attempt + 1)  # 10s, 20s, 30s
+            try:
+                body = r.json()
+                detail = body.get("detail", "")
+                # "Expected available in 25 seconds."
+                import re as _re
+                m = _re.search(r"(\d+)\s+second", detail)
+                if m:
+                    wait = int(m.group(1)) + 2
+            except Exception:
+                pass
+            await asyncio.sleep(wait)
+            continue
+
         r.raise_for_status()
         return r.json()
 
+    # Should not reach here, but just in case
+    r.raise_for_status()
+    return r.json()
+
 
 # ── Territory slug resolution ────────────────────────────────────────
-# Slug pattern: lowercase(name).replace(non-alnum, "-") + "-" + tipo_suffix
 # The /territori.json endpoint does NOT support text search.
-# Instead we construct the slug directly and verify via a HEAD-like request
-# to the aggregati endpoint. This avoids fetching 322 pages of territory data.
+# We construct the slug directly from the name and known type.
+# For regions and provinces we skip the API verification to save rate limit.
 
-# Well-known Italian regions for fast lookup
 _REGIONS = {
     "abruzzo", "basilicata", "calabria", "campania", "emilia-romagna",
     "friuli-venezia-giulia", "lazio", "liguria", "lombardia", "marche",
@@ -100,7 +109,6 @@ _REGIONS = {
     "trentino-alto-adige", "umbria", "valle-d-aosta", "veneto",
 }
 
-# Well-known province names (capitals / major cities that are also provinces)
 _PROVINCES = {
     "agrigento", "alessandria", "ancona", "arezzo", "ascoli-piceno",
     "asti", "avellino", "bari", "barletta-andria-trani", "belluno",
@@ -123,6 +131,19 @@ _PROVINCES = {
     "vibo-valentia", "vicenza", "viterbo",
 }
 
+# Major Italian cities that are also province capitals — return as comune
+# to avoid ambiguity (most users asking about "Napoli" mean the city)
+_MAJOR_CITIES = {
+    "roma", "milano", "napoli", "torino", "palermo", "genova", "bologna",
+    "firenze", "bari", "catania", "venezia", "verona", "messina", "padova",
+    "trieste", "brescia", "parma", "taranto", "prato", "modena", "reggio-di-calabria",
+    "reggio-nell-emilia", "perugia", "livorno", "ravenna", "cagliari",
+    "foggia", "rimini", "salerno", "ferrara", "sassari", "latina", "monza",
+    "siracusa", "pescara", "bergamo", "trento", "vicenza", "terni",
+    "bolzano", "novara", "piacenza", "ancona", "andria", "arezzo",
+    "udine", "cesena", "lecce",
+}
+
 
 def _name_to_slug(name: str) -> str:
     """Convert a territory name to slug base (without type suffix)."""
@@ -132,35 +153,32 @@ def _name_to_slug(name: str) -> str:
 async def find_territory_slug(name: str) -> str | None:
     """
     Resolve an Italian territory name to its OpenCoesione slug.
-    Tries to construct the slug directly (comune → regione → provincia)
-    and verifies it exists via the aggregati endpoint.
-    Returns the slug string or None.
+    Uses known lookups to avoid API calls when possible.
+    Only hits the API for unknown municipality names.
     """
     slug_base = _name_to_slug(name)
 
-    # Check if it's a known region
+    # Known regions — no API call needed
     if slug_base in _REGIONS:
         return f"{slug_base}-regione"
 
-    # Try in order: comune first (most common use case), then provincia, then regione
-    candidates = [
-        f"{slug_base}-comune",
-        f"{slug_base}-provincia",
-        f"{slug_base}-regione",
-    ]
+    # Known provinces — no API call needed
+    if slug_base in _PROVINCES and slug_base not in _MAJOR_CITIES:
+        return f"{slug_base}-provincia"
 
-    # If it's a known province, try provincia first
-    if slug_base in _PROVINCES:
-        candidates = [
-            f"{slug_base}-provincia",
-            f"{slug_base}-comune",
-            f"{slug_base}-regione",
-        ]
+    # Major cities — try as comune first (1 API call max)
+    # For everything else, try comune then provincia (2 API calls max)
+    if slug_base in _MAJOR_CITIES:
+        candidates = [f"{slug_base}-comune"]
+    elif slug_base in _PROVINCES:
+        # It's both a province and likely a city — try comune first
+        candidates = [f"{slug_base}-comune", f"{slug_base}-provincia"]
+    else:
+        candidates = [f"{slug_base}-comune", f"{slug_base}-provincia"]
 
     for slug in candidates:
         try:
             data = await api_get(f"/aggregati/territori/{slug}.json")
-            # If we get data back with a contesto, it's valid
             if data.get("contesto") or data.get("aggregati"):
                 return slug
         except httpx.HTTPStatusError as e:
@@ -222,8 +240,8 @@ async def search_territories(query: str, max_results: int = 20) -> list[dict]:
     q_lower = query.lower().strip()
     matches = []
 
-    # Fetch a few pages and filter — don't try to cache all 322 pages
-    for page in range(1, 6):  # 5 pages = 125 territories
+    # Fetch only 3 pages to conserve rate limit
+    for page in range(1, 4):
         try:
             data = await api_get("/territori.json", params={"page": str(page)})
             for t in data.get("results", []):
@@ -236,7 +254,7 @@ async def search_territories(query: str, max_results: int = 20) -> list[dict]:
         except httpx.HTTPStatusError:
             break
 
-    # If not enough matches found in first pages, try constructing slugs
+    # If not enough matches, construct slug candidates
     if not matches:
         slug_base = _name_to_slug(query)
         for suffix in ["comune", "provincia", "regione"]:
