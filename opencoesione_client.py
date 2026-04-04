@@ -141,13 +141,26 @@ _MAJOR_CITIES = {
     "foggia", "rimini", "salerno", "ferrara", "sassari", "latina", "monza",
     "siracusa", "pescara", "bergamo", "trento", "vicenza", "terni",
     "bolzano", "novara", "piacenza", "ancona", "andria", "arezzo",
-    "udine", "cesena", "lecce",
+    "udine", "cesena", "lecce", "crotone", "cosenza", "catanzaro",
+    "potenza", "matera", "campobasso", "isernia", "avellino", "benevento",
+    "caserta", "agrigento", "caltanissetta", "enna", "ragusa", "trapani",
+    "vibo-valentia", "l-aquila", "chieti", "teramo",
+}
+
+
+# Common name → canonical slug aliases for names that don't slugify correctly
+_SLUG_ALIASES = {
+    "reggio-calabria": "reggio-di-calabria",
+    "reggio-emilia": "reggio-nell-emilia",
+    "l-aquila": "l-aquila",
+    "forli-cesena": "forli-cesena",
 }
 
 
 def _name_to_slug(name: str) -> str:
     """Convert a territory name to slug base (without type suffix)."""
-    return re.sub(r"[^a-z0-9]+", "-", name.lower().strip()).strip("-")
+    raw = re.sub(r"[^a-z0-9]+", "-", name.lower().strip()).strip("-")
+    return _SLUG_ALIASES.get(raw, raw)
 
 
 async def find_territory_slug(name: str) -> str | None:

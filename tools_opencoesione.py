@@ -248,7 +248,12 @@ async def get_project_detail(codice_locale: str) -> str:
     - codice_locale: the project's local code (e.g. "1MISEREACTEU_NOTAX")
     """
     codice_clean = codice_locale.strip().lower()
-    data = await api_get(f"/progetti/{codice_clean}.json")
+    try:
+        data = await api_get(f"/progetti/{codice_clean}.json")
+    except Exception as e:
+        if "404" in str(e):
+            return f"Progetto con codice '{codice_locale}' non trovato. Verifica il codice_locale e riprova."
+        raise
 
     titolo = data.get("oc_titolo_progetto", "N/D")
     sintesi = data.get("oc_sintesi_progetto", "")
@@ -387,7 +392,10 @@ async def search_beneficiaries(
         cf_clean = codice_fiscale.strip()
         try:
             data = await api_get(f"/soggetti/{cf_clean}.json")
-            nome = data.get("denominazione", "N/D")
+            nome = data.get("denominazione", "")
+            # Check if we got a real record (not an empty shell)
+            if not nome or nome == "N/D":
+                return f"Soggetto con codice fiscale '{cf_clean}' non trovato nel sistema."
             cf = data.get("codice_fiscale", cf_clean)
             ruoli_list = data.get("ruoli", [])
             ruoli_str = ", ".join(ruoli_list) if isinstance(ruoli_list, list) else str(ruoli_list)
