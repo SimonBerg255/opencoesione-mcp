@@ -19,6 +19,8 @@ from tools_opencoesione import (
     list_reference_data,
 )
 
+CONTEXT_SAFE_LIMIT = 8000  # max chars a tool should return
+
 results = []
 
 
@@ -32,6 +34,12 @@ def test(name: str, coro, *args, **kwargs):
         print(result[:500])
         if len(result) < 20:
             raise ValueError(f"Response too short: '{result}'")
+        if len(result) > CONTEXT_SAFE_LIMIT:
+            raise ValueError(
+                f"Response too large: {len(result)} chars exceeds "
+                f"context-safe limit of {CONTEXT_SAFE_LIMIT}. "
+                f"Add truncation or reduce output."
+            )
         results.append((name, True, None))
         print("✅ PASS")
     except Exception as e:

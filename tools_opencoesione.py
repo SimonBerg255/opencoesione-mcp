@@ -15,7 +15,20 @@ from opencoesione_client import (
     search_territories,
 )
 
-MAX_RESULTS = 20
+MAX_RESULTS = 10
+SAFE_OUTPUT_CAP = 6000
+
+
+def _safe_return(data: str, label: str = "result") -> str:
+    """Hard cap on output to protect LLM context window."""
+    if len(data) <= SAFE_OUTPUT_CAP:
+        return data
+    truncated = data[:SAFE_OUTPUT_CAP]
+    return (
+        truncated
+        + f"\n\n[TRONCATO — {label} supera {SAFE_OUTPUT_CAP} caratteri. "
+        + "Usa filtri più specifici (tema, territorio, stato) o richiedi una sezione specifica.]"
+    )
 
 
 def _fmt_money(val: str | None) -> str:
@@ -37,34 +50,41 @@ def _fmt_money(val: str | None) -> str:
 
 
 def _fmt_project_summary(p: dict) -> str:
-    """Format a project summary from list results."""
+    """Format a compact project summary from list results."""
     cod = p.get("cod_locale_progetto", "N/D")
-    titolo = p.get("oc_titolo_progetto", "N/D")
+    titolo = (p.get("oc_titolo_progetto", "N/D") or "N/D")[:120]
     tema = p.get("oc_tema_sintetico", "N/D")
     stato = p.get("oc_stato_progetto", "N/D")
     fin = _fmt_money(p.get("oc_finanz_tot_pub_netto"))
     pag = _fmt_money(p.get("tot_pagamenti"))
-    avanz = p.get("percentuale_avanzamento", "N/D")
-    ciclo = p.get("oc_descr_ciclo", "")
 
+    # Show max 3 soggetti in summary — some projects have thousands
     soggetti_str = ""
-    for s in p.get("soggetti", []):
+    soggetti = p.get("soggetti", [])
+    shown = 0
+    for s in soggetti:
+        if shown >= 3:
+            break
         if isinstance(s, dict):
-            nome = s.get("denominazione", "N/D")
+            nome = (s.get("denominazione", "N/D") or "N/D")[:80]
             ruoli = ", ".join(s.get("ruoli", []))
             soggetti_str += f"\n  Soggetto: {nome} ({ruoli})"
+            shown += 1
+    if len(soggetti) > 3:
+        soggetti_str += f"\n  ... e altri {len(soggetti) - 3} soggetti"
 
-    territori_str = ""
+    # Show max 3 territori
     terr_list = p.get("territori", [])
+    territori_str = ""
     if terr_list:
-        territori_str = f"\n  Territori: {', '.join(str(t) for t in terr_list[:5])}"
+        territori_str = f"\n  Territori: {', '.join(str(t) for t in terr_list[:3])}"
+        if len(terr_list) > 3:
+            territori_str += f" (+{len(terr_list) - 3} altri)"
 
     return (
         f"**{titolo}**\n"
-        f"  Codice locale: {cod}\n"
-        f"  Tema: {tema} | Stato: {stato} | Avanzamento: {avanz}\n"
-        f"  Finanziamento pubblico: {fin} | Pagamenti: {pag}\n"
-        f"  Ciclo: {ciclo}"
+        f"  Codice: {cod} | Tema: {tema} | Stato: {stato}\n"
+        f"  Finanziamento: {fin} | Pagamenti: {pag}"
         f"{soggetti_str}"
         f"{territori_str}"
     )
@@ -166,11 +186,15 @@ async def search_projects(
     for p in results[:MAX_RESULTS]:
         lines.append(_fmt_project_summary(p))
         lines.append("")
+        # Stop early if output is already large
+        if len("\n".join(lines)) > SAFE_OUTPUT_CAP - 200:
+            lines.append("... (ulteriori risultati omessi per limiti di spazio)")
+            break
 
     if count > MAX_RESULTS:
-        lines.append(f"→ Per vedere più risultati, chiama di nuovo con page={current_page + 1}")
+        lines.append(f"→ Per più risultati: page={current_page + 1}")
 
-    return "\n".join(lines)
+    return _safe_return("\n".join(lines), "search_projects")
 
 
 async def get_project_detail(codice_locale: str) -> str:
@@ -251,21 +275,22 @@ async def get_project_detail(codice_locale: str) -> str:
     if data_fine_eff:
         lines.append(f"  Fine effettiva: {data_fine_eff}")
 
-    # Subjects
+    # Subjects — cap at 5 (some projects have thousands)
     soggetti = data.get("soggetti", [])
     if soggetti:
         lines.append("")
         lines.append("## Soggetti")
-        for s in soggetti[:10]:
+        for s in soggetti[:5]:
             if isinstance(s, dict):
-                nome = s.get("denominazione", "N/D")
-                cf = s.get("codice_fiscale", "")
+                nome = (s.get("denominazione", "N/D") or "N/D")[:80]
                 ruoli = s.get("ruoli", [])
                 if isinstance(ruoli, list):
                     ruoli_str = ", ".join(r.get("ruolo", str(r)) if isinstance(r, dict) else str(r) for r in ruoli)
                 else:
                     ruoli_str = str(ruoli)
-                lines.append(f"  - {nome} (CF: {cf}) — Ruoli: {ruoli_str}")
+                lines.append(f"  - {nome} — {ruoli_str}")
+        if len(soggetti) > 5:
+            lines.append(f"  ... e altri {len(soggetti) - 5} soggetti")
 
     # Territories
     territori = data.get("territori", [])
@@ -298,7 +323,7 @@ async def get_project_detail(codice_locale: str) -> str:
         lines.append("")
         lines.append(f"**Pagina progetto:** {link}")
 
-    return "\n".join(lines)
+    return _safe_return("\n".join(lines), "get_project_detail")
 
 
 async def search_beneficiaries(
@@ -381,9 +406,9 @@ async def search_beneficiaries(
         lines.append("")
 
     if count > MAX_RESULTS:
-        lines.append(f"→ Per altri risultati, chiama con page={current_page + 1}")
+        lines.append(f"→ Per altri risultati: page={current_page + 1}")
 
-    return "\n".join(lines)
+    return _safe_return("\n".join(lines), "search_beneficiaries")
 
 
 async def get_territory_summary(territorio: str) -> str:
@@ -494,7 +519,7 @@ async def get_territory_summary(territorio: str) -> str:
     lines.append(f"Dati aggiornati al: {data.get('data_aggiornamento', 'N/D')}")
     lines.append("Fonte: OpenCoesione (CC BY-SA 3.0)")
 
-    return "\n".join(lines)
+    return _safe_return("\n".join(lines))
 
 
 async def list_reference_data(
@@ -528,7 +553,7 @@ async def list_reference_data(
             slug = t.get("slug", "")
             desc = t.get("descrizione_breve", "")
             lines.append(f"  - `{slug}` — {desc}")
-        return "\n".join(lines)
+        return _safe_return("\n".join(lines))
 
     elif type_lower == "nature":
         items = await get_nature()
@@ -537,7 +562,7 @@ async def list_reference_data(
             slug = n.get("slug", "")
             desc = n.get("descrizione_breve", "")
             lines.append(f"  - `{slug}` — {desc}")
-        return "\n".join(lines)
+        return _safe_return("\n".join(lines))
 
     elif type_lower == "programmi":
         items = await get_programmi()
@@ -551,7 +576,7 @@ async def list_reference_data(
             lines.append(f"  - `{codice}` — {desc}")
         if len(items) > MAX_RESULTS:
             lines.append(f"\n→ Mostrati {MAX_RESULTS} di {len(items)}. Usa un filtro query più specifico.")
-        return "\n".join(lines)
+        return _safe_return("\n".join(lines))
 
     elif type_lower == "territori":
         if not query:
@@ -568,7 +593,7 @@ async def list_reference_data(
             lines.append(f"  - `{slug}` — {nome} ({tipo})")
         if len(matches) > MAX_RESULTS:
             lines.append(f"\n→ Mostrati {MAX_RESULTS} di {len(matches)}. Specifica un filtro query più preciso.")
-        return "\n".join(lines)
+        return _safe_return("\n".join(lines))
 
     else:
         return f"Tipo '{type}' non valido. Valori ammessi: temi, nature, programmi, territori"
