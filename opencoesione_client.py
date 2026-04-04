@@ -63,25 +63,25 @@ async def api_get(path: str, params: dict | None = None, timeout: float = 60.0) 
     url = f"{BASE_URL}{path}"
     auth = _get_auth()
 
+    headers = {
+        "User-Agent": "Mozilla/5.0 (compatible; OpenCoesioneMCP/1.0; +https://opencoesione.gov.it)",
+        "Accept": "application/json",
+    }
     async with httpx.AsyncClient(
         timeout=timeout,
         follow_redirects=True,
         auth=auth,
     ) as client:
-        r = await client.get(
-            url,
-            params=params,
-            headers={"User-Agent": "intric-mcp/1.0", "Accept": "application/json"},
-        )
+        r = await client.get(url, params=params, headers=headers)
         # Handle rate limiting with retry
         if r.status_code == 429:
             await asyncio.sleep(8)
             await _rate_wait()
-            r = await client.get(
-                url,
-                params=params,
-                headers={"User-Agent": "intric-mcp/1.0", "Accept": "application/json"},
-            )
+            r = await client.get(url, params=params, headers=headers)
+        # Handle 403 with retry — some WAFs block on first request from new IPs
+        if r.status_code == 403:
+            await asyncio.sleep(3)
+            r = await client.get(url, params=params, headers=headers)
         r.raise_for_status()
         return r.json()
 
